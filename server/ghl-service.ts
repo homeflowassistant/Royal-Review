@@ -8,7 +8,7 @@
  * - Installation management (CRUD on ghl_installations table)
  */
 
-import { delete as deleteDb, eq, or } from "drizzle-orm";
+import { delete as deleteDb, eq, or, sql } from "drizzle-orm";
 import { getDb } from "./db.js";
 import { ENV } from "./_core/env.js";
 import { ghlInstallations, type GHLInstallation } from "../drizzle/schema.js";
@@ -1089,10 +1089,45 @@ export async function refreshAccessToken(
   if (!response.ok) {
     const errorBody = await response.text();
     console.error("[GHL] Token refresh failed:", response.status, errorBody);
-    throw new Error(`GHL token refresh failed: ${response.status}`);
+    throw new GHLTokenRefreshError(response.status, errorBody);
   }
 
   return response.json() as Promise<GHLTokenResponse>;
+}
+
+/** A failed call to GHL's refresh-token endpoint. */
+export class GHLTokenRefreshError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly responseBody: string
+  ) {
+    super(`GHL token refresh failed: ${status}`);
+    this.name = "GHLTokenRefreshError";
+  }
+
+  /** GHL rejected the refresh token itself: only a reinstall can produce a new one. */
+  get isInvalidRefreshToken(): boolean {
+    return this.status === 401 || /invalid_grant|invalid refresh token/i.test(this.responseBody);
+  }
+}
+
+/**
+ * The stored refresh token is dead. For the agency row this blocks every new
+ * sub-account install (including SaaS / snapshot auto-installs) until the agency
+ * reinstalls the app.
+ */
+export class GHLReauthRequiredError extends Error {
+  constructor(
+    public readonly installationId: string,
+    public readonly isAgency: boolean
+  ) {
+    super(
+      isAgency
+        ? `GHL agency refresh token for company ${installationId} is no longer valid. Reinstall the app at the agency level; until then no new sub-account can be connected.`
+        : `GHL refresh token for location ${installationId} is no longer valid. The app must be reinstalled in this sub-account.`
+    );
+    this.name = "GHLReauthRequiredError";
+  }
 }
 
 // ─── Installation Management ─────────────────────────────────────────
@@ -1255,10 +1290,116 @@ export async function removeInstallation(locationId: string): Promise<void> {
 }
 
 /**
- * Update the workflow ID for a specific installation.
+ * The agency (Company) token is stored in the row whose locationId equals its companyId.
  */
+export function isAgencyInstallation(installation: Pick<GHLInstallation, "locationId" | "companyId">): boolean {
+  return Boolean(installation.companyId) && installation.companyId === installation.locationId;
+}
+
 /**
- * Get a valid access token for a location, refreshing if needed.
+ * All agency (Company) installations.
+ */
+export async function getAgencyInstallations(): Promise<GHLInstallation[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(ghlInstallations)
+    .where(eq(ghlInstallations.locationId, ghlInstallations.companyId));
+}
+
+// ─── Token refresh (serialized) ──────────────────────────────────────
+//
+// GHL refresh tokens are single-use: refreshing returns a new refresh token and
+// invalidates the old one. If two requests refresh with the same token at once,
+// one of them is left holding a dead token. For the agency row that breaks every
+// SaaS / snapshot auto-install, so refreshes are serialized twice over:
+//  - in-process: concurrent callers for the same row share one refresh promise;
+//  - across processes: a Postgres advisory lock, then the row is re-read, so a
+//    refresh that another instance finished meanwhile is reused, not repeated.
+
+type RefreshOptions = {
+  /** Refresh only when the stored token expires within this many ms. */
+  refreshIfExpiresWithinMs: number;
+  /** The access token GHL just rejected (401). Forces a refresh unless the row already holds a newer token. */
+  rejectedAccessToken?: string;
+};
+
+const refreshesInFlight = new Map<string, Promise<string>>();
+
+function refreshInstallationWithLock(installationId: string, options: RefreshOptions): Promise<string> {
+  const inFlight = refreshesInFlight.get(installationId);
+  if (inFlight) return inFlight;
+
+  const refresh = performLockedRefresh(installationId, options).finally(() => {
+    refreshesInFlight.delete(installationId);
+  });
+  refreshesInFlight.set(installationId, refresh);
+  return refresh;
+}
+
+async function performLockedRefresh(installationId: string, options: RefreshOptions): Promise<string> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`ghl-token-refresh:${installationId}`}))`);
+
+    const [installation] = await tx
+      .select()
+      .from(ghlInstallations)
+      .where(eq(ghlInstallations.locationId, installationId))
+      .limit(1);
+    if (!installation) {
+      throw new Error(`No GHL installation found for location: ${installationId}`);
+    }
+
+    const now = Date.now();
+    const stillValid = now + TOKEN_REFRESH_BUFFER_MS < installation.expiresAt;
+    if (options.rejectedAccessToken) {
+      // Someone else already replaced the token GHL rejected.
+      if (installation.accessToken !== options.rejectedAccessToken && stillValid) {
+        return installation.accessToken;
+      }
+    } else if (now + options.refreshIfExpiresWithinMs < installation.expiresAt) {
+      // Refreshed by another request or instance while we waited for the lock.
+      return installation.accessToken;
+    }
+
+    const agency = isAgencyInstallation(installation);
+    console.log(`[GHL] Refreshing ${agency ? "agency" : "location"} token for ${installationId}`);
+
+    let newTokens: GHLTokenResponse;
+    try {
+      newTokens = await refreshAccessToken(installation.refreshToken);
+    } catch (error) {
+      if (error instanceof GHLTokenRefreshError && error.isInvalidRefreshToken) {
+        const reauth = new GHLReauthRequiredError(installationId, agency);
+        console.error(`[GHL] ${agency ? "AGENCY MUST REINSTALL THE APP" : "SUB-ACCOUNT MUST REINSTALL THE APP"}: ${reauth.message}`);
+        throw reauth;
+      }
+      throw error;
+    }
+
+    await tx
+      .update(ghlInstallations)
+      .set({
+        accessToken: newTokens.access_token,
+        // Never fall back to the access token: that would store an unusable refresh token.
+        refreshToken: newTokens.refresh_token || installation.refreshToken,
+        expiresAt: Date.now() + (Number(newTokens.expires_in) || 60 * 60 * 24) * 1000,
+        scopes: newTokens.scope ?? installation.scopes,
+        updatedAt: new Date(),
+      })
+      .where(eq(ghlInstallations.locationId, installationId));
+
+    return newTokens.access_token;
+  });
+}
+
+/**
+ * Get a valid access token for a location (or the agency row, by companyId), refreshing if needed.
  */
 export async function getValidAccessToken(
   locationId: string
@@ -1268,34 +1409,54 @@ export async function getValidAccessToken(
     throw new Error(`No GHL installation found for location: ${locationId}`);
   }
 
-  // Check if token needs refresh
-  if (Date.now() + TOKEN_REFRESH_BUFFER_MS >= installation.expiresAt) {
-    console.log(`[GHL] Refreshing token for location ${locationId}`);
-    try {
-      const newTokens = await refreshAccessToken(installation.refreshToken);
-      await upsertInstallation(newTokens, locationId);
-      return newTokens.access_token;
-    } catch (error) {
-      console.error(`[GHL] Failed to refresh token for ${locationId}:`, error);
-      throw new Error("Failed to refresh GHL access token. The app may need to be reinstalled.");
-    }
+  if (Date.now() + TOKEN_REFRESH_BUFFER_MS < installation.expiresAt) {
+    return installation.accessToken;
   }
 
-  return installation.accessToken;
+  try {
+    return await refreshInstallationWithLock(locationId.trim(), {
+      refreshIfExpiresWithinMs: TOKEN_REFRESH_BUFFER_MS,
+    });
+  } catch (error) {
+    if (error instanceof GHLReauthRequiredError) throw error;
+    console.error(`[GHL] Failed to refresh token for ${locationId}:`, error);
+    throw new Error("Failed to refresh GHL access token. The app may need to be reinstalled.");
+  }
 }
 
 /**
- * Force a refresh of the token for a location and persist the rotated refresh token.
+ * Refresh after GHL rejected an access token (401) and persist the rotated refresh token.
+ * Pass the rejected token so a refresh that already happened elsewhere is reused.
  */
-export async function refreshInstallationAccessToken(locationId: string): Promise<string> {
-  const installation = await getInstallation(locationId);
-  if (!installation) {
-    throw new Error(`No GHL installation found for location: ${locationId}`);
-  }
+export async function refreshInstallationAccessToken(
+  locationId: string,
+  rejectedAccessToken?: string
+): Promise<string> {
+  return refreshInstallationWithLock(locationId.trim(), {
+    refreshIfExpiresWithinMs: Number.POSITIVE_INFINITY,
+    rejectedAccessToken,
+  });
+}
 
-  const newTokens = await refreshAccessToken(installation.refreshToken);
-  await upsertInstallation(newTokens, locationId);
-  return newTokens.access_token;
+/**
+ * Refresh agency tokens that expire within `windowMs`. Run on a schedule so the
+ * agency refresh token is used regularly and a dead one is reported right away,
+ * not when a customer's SaaS install fails.
+ */
+export async function keepAgencyTokensAlive(windowMs: number): Promise<void> {
+  const agencies = await getAgencyInstallations();
+  for (const agency of agencies) {
+    if (Date.now() + windowMs < agency.expiresAt) continue;
+    try {
+      await refreshInstallationWithLock(agency.locationId, { refreshIfExpiresWithinMs: windowMs });
+      console.log(`[GHL] Agency token kept alive for company ${agency.locationId}`);
+    } catch (error) {
+      // GHLReauthRequiredError is already logged loudly inside the refresh.
+      if (!(error instanceof GHLReauthRequiredError)) {
+        console.error(`[GHL] Agency token keep-alive failed for company ${agency.locationId}:`, error);
+      }
+    }
+  }
 }
 
 // ─── GHL API Calls ───────────────────────────────────────────────────
@@ -1359,7 +1520,7 @@ export async function upsertContactWithTag(
   let { response, body } = await postContact(accessToken);
 
   if (!response.ok && response.status === 401 && options.retryOnUnauthorized !== false) {
-    accessToken = await refreshInstallationAccessToken(locationId);
+    accessToken = await refreshInstallationAccessToken(locationId, accessToken);
     const retry = await postContact(accessToken);
     response = retry.response;
     body = retry.body;

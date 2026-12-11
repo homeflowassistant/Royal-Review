@@ -30,6 +30,7 @@ import {
   type GHLContactData,
   type GHLContactStatusFilter,
 } from "../ghl-service.js";
+import { recoverMissingLocationInstallation } from "../ghl-oauth.js";
 
 // Contact data schema
 const contactSchema = z.object({
@@ -113,7 +114,18 @@ export const ghlRouter = router({
     .input(z.object({ locationId: z.string().min(1) }))
     .query(async ({ input }) => {
       const normalizedLocationId = input.locationId.trim();
-      const installation = await getInstallation(normalizedLocationId);
+      let installation = await getInstallation(normalizedLocationId);
+      const recovered =
+        !installation &&
+        (await recoverMissingLocationInstallation(normalizedLocationId).catch((error) => {
+          console.error(`[GHL] Install recovery failed for ${normalizedLocationId}:`, error);
+          return false;
+        }));
+      if (recovered) {
+        // The INSTALL webhook was missed or failed (e.g. SaaS auto-install while the
+        // agency token was broken); the location was just connected from the agency token.
+        installation = await getInstallation(normalizedLocationId);
+      }
       if (!installation) {
         console.warn(`[GHL] No installation found for location/company id: ${normalizedLocationId}`);
         return {
