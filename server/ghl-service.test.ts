@@ -10,6 +10,10 @@ vi.mock("./ghl-service", () => ({
   getValidAccessToken: vi.fn(),
 }));
 
+vi.mock("./ghl-oauth", () => ({
+  recoverMissingLocationInstallation: vi.fn().mockResolvedValue(false),
+}));
+
 import {
   getInstallation,
   getAllInstallations,

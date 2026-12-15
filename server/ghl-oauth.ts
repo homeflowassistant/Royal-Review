@@ -11,14 +11,13 @@ import type { Express, Request, Response } from "express";
 import {
   exchangeCodeForTokens,
   getAgencyInstallation,
+  getAgencyInstallations,
   getInstallation,
   removeInstallation,
   upsertInstallation,
   updateCustomValuesOnInstall,
-  getValidAccessToken, // <-- ADD THIS IMPORT
+  getValidAccessToken,
 } from "./ghl-service.js";
-
-
 
 async function delay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
@@ -27,9 +26,9 @@ async function delay(ms: number): Promise<void> {
 export async function processLocationInstall(
   agencyToken: string,
   companyId: string,
-  locationId: string
+  locationId: string,
+  maxAttempts = 3
 ): Promise<void> {
-  const maxAttempts = 3;
   const delayMs = Number(process.env.GHL_LOCATION_TOKEN_RETRY_DELAY_MS || 3000);
 
   let lastError: Error | undefined;
@@ -104,6 +103,127 @@ export async function processLocationInstall(
   }
 
   throw lastError ?? new Error("GHL location-token exchange failed");
+}
+
+// ─── Location installs from the agency token ─────────────────────────
+//
+// With the app in a snapshot / SaaS plan, GHL installs it in new sub-accounts
+// without an OAuth screen: no callback, only the INSTALL webhook. The
+// sub-account's token must be minted from the stored agency token.
+
+type EnsureLocationOptions = {
+  /** Agency that owns the location. When unknown, every stored agency is tried. */
+  companyId?: string;
+  /** Mint a new token even if the location already has one (INSTALL webhook). */
+  replaceExisting?: boolean;
+  /** How long to wait for the agency row to appear (the OAuth callback can lag the webhook). */
+  waitForAgency?: boolean;
+  /** Attempts per location-token exchange. */
+  maxAttempts?: number;
+};
+
+const locationInstallsInFlight = new Map<string, Promise<boolean>>();
+
+/**
+ * Make sure a sub-account has its own stored token, minting one from the agency
+ * token when needed. Concurrent calls for one location share a single attempt.
+ * Resolves true when the location has a token afterwards; never throws.
+ */
+export function ensureLocationInstallation(locationId: string, options: EnsureLocationOptions = {}): Promise<boolean> {
+  const key = locationId.trim();
+  const inFlight = locationInstallsInFlight.get(key);
+  if (inFlight) return inFlight;
+
+  const attempt = installLocationFromAgency(key, options)
+    .catch((error: unknown) => {
+      // GHLReauthRequiredError is already logged loudly where it is raised.
+      if ((error as Error | undefined)?.name !== "GHLReauthRequiredError") {
+        console.error("[GHL Install] Could not connect location", { locationId: key, error });
+      }
+      return false;
+    })
+    .finally(() => locationInstallsInFlight.delete(key));
+  locationInstallsInFlight.set(key, attempt);
+  return attempt;
+}
+
+async function waitForAgencyInstallation(companyId: string, locationId: string) {
+  const maxAttempts = 5;
+  let agencyInstallation = await getAgencyInstallation(companyId);
+  for (let attempt = 1; !agencyInstallation && attempt <= maxAttempts; attempt += 1) {
+    const waitMs = 3000 * 2 ** (attempt - 1);
+    console.warn("[GHL Install] Agency token not ready; retrying", { companyId, locationId, attempt, waitMs });
+    await delay(waitMs);
+    agencyInstallation = await getAgencyInstallation(companyId);
+  }
+  return agencyInstallation;
+}
+
+async function installLocationFromAgency(locationId: string, options: EnsureLocationOptions): Promise<boolean> {
+  if (!options.replaceExisting && (await getInstallation(locationId))) {
+    return true;
+  }
+
+  const envCompanyId = process.env.GHL_COMPANY_ID?.trim();
+  const companyIds = options.companyId
+    ? [options.companyId]
+    : envCompanyId
+      ? [envCompanyId]
+      : (await getAgencyInstallations()).map((agency) => agency.locationId);
+
+  if (companyIds.length === 0) {
+    console.error("[GHL Install] No agency token stored; the agency must install the app first", { locationId });
+    return false;
+  }
+
+  for (const companyId of companyIds) {
+    const agencyInstallation = options.waitForAgency
+      ? await waitForAgencyInstallation(companyId, locationId)
+      : await getAgencyInstallation(companyId);
+    if (!agencyInstallation) {
+      console.error("[GHL Install] No agency token stored for company", { companyId, locationId });
+      continue;
+    }
+
+    // Refreshes (serialized) when the stored agency token has expired.
+    const agencyToken = await getValidAccessToken(companyId);
+    try {
+      await processLocationInstall(agencyToken, companyId, locationId, options.maxAttempts);
+    } catch (error) {
+      console.error("[GHL Install] Location-token exchange failed for company", { companyId, locationId, error });
+      continue;
+    }
+
+    updateCustomValuesOnInstall(locationId).catch(console.error);
+    return true;
+  }
+
+  return false;
+}
+
+const RECOVERY_RETRY_INTERVAL_MS = 60 * 1000;
+const lastRecoveryAttempt = new Map<string, number>();
+
+/**
+ * Connect a sub-account that opened the app but has no stored token, for example
+ * because its INSTALL webhook arrived while the agency token was broken. Throttled
+ * per location so page polling does not hammer GHL.
+ */
+export async function recoverMissingLocationInstallation(locationId: string): Promise<boolean> {
+  const key = locationId.trim();
+  if (!/^[A-Za-z0-9_-]{6,64}$/.test(key)) return false;
+
+  const last = lastRecoveryAttempt.get(key);
+  if (last && Date.now() - last < RECOVERY_RETRY_INTERVAL_MS) return false;
+  lastRecoveryAttempt.set(key, Date.now());
+
+  console.warn("[GHL Install] No token for location; trying to connect it from the agency token", { locationId: key });
+  const connected = await ensureLocationInstallation(key, { maxAttempts: 1 });
+  if (connected) {
+    lastRecoveryAttempt.delete(key);
+    console.log("[GHL Install] Recovered missing location install", { locationId: key });
+  }
+  return connected;
 }
 
 export function registerGHLOAuthRoutes(app: Express): void {
@@ -219,40 +339,27 @@ export function registerGHLOAuthRoutes(app: Express): void {
           installType,
         });
 
-        const maxAttempts = 5;
-        let agencyInstallation = await getAgencyInstallation(companyId);
-        let attempt = 1;
+        // Acknowledge at once and connect the location in the background. Holding the
+        // request open made GHL resend the webhook, which started overlapping agency
+        // token refreshes. A location this misses is recovered the next time the app
+        // opens in it (recoverMissingLocationInstallation).
+        res.json({ success: true, accepted: true });
 
-        while (!agencyInstallation && attempt <= maxAttempts) {
-          const waitMs = 3000 * 2 ** (attempt - 1);
-          console.warn("[GHL Webhook] Agency token not ready; retrying", {
-            companyId,
-            locationId,
-            attempt,
-            waitMs,
-          });
-          await delay(waitMs);
-          agencyInstallation = await getAgencyInstallation(companyId);
-          attempt += 1;
-        }
-
-        if (!agencyInstallation) {
-          console.error("[GHL Webhook] Agency token was never received from the OAuth callback", {
-            companyId,
-            locationId,
-            attempts: maxAttempts,
-          });
-          return res.status(500).json({ error: "Agency token not available for location install" });
-        }
-
-        console.log("[GHL Webhook] Agency token found", {
+        void ensureLocationInstallation(locationId, {
           companyId,
-          locationId,
-          hasAgencyToken: Boolean(agencyInstallation.accessToken),
+          replaceExisting: true,
+          waitForAgency: true,
+        }).then((connected) => {
+          if (connected) {
+            console.log("[GHL Webhook] Location connected", { companyId, locationId });
+          } else {
+            console.error("[GHL Webhook] Location NOT connected; it will be retried when the app is opened in it", {
+              companyId,
+              locationId,
+            });
+          }
         });
-        const freshAgencyToken = await getValidAccessToken(companyId);
-        await processLocationInstall(agencyInstallation.accessToken, companyId, locationId);
-        updateCustomValuesOnInstall(locationId).catch(console.error);
+        return;
       } else if (payload.type === "UNINSTALL" && payload.locationId) {
         await removeInstallation(payload.locationId);
         console.log(`[GHL Webhook] App uninstalled for location: ${payload.locationId}`);
